@@ -4,18 +4,19 @@
  * chỉnh đáp án và lời giải thích, nhập / xuất JSON, khôi phục bộ mặc định.
  */
 
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Question, QuestionDifficulty, QuestionKind, QuestionOption } from '../data/questions'
 import {
   DIFFICULTIES,
   OPTION_IDS,
   createQuestionId,
   exportBankJson,
+  fetchSheetBank,
+  getDefaultBank,
   loadBank,
   normalizeQuestion,
   parseBankJson,
-  resetBank,
-  saveBank,
+  saveSheetBank,
   validateQuestion,
   type QuestionBank,
 } from '../data/questionStore'
@@ -139,6 +140,30 @@ export default function QuestionManager() {
   const [formError, setFormError] = useState('')
   const [notice, setNotice] = useState('')
   const fileRef = useRef<HTMLInputElement>(null)
+  const [password, setPassword] = useState('')
+  const [rev, setRev] = useState<string | null>(null)
+  const [sheetEmpty, setSheetEmpty] = useState(false)
+  const [busy, setBusy] = useState(false)
+
+  const reload = async () => {
+    setBusy(true)
+    setNotice('Đang tải câu hỏi từ Google Sheet…')
+    try {
+      const state = await fetchSheetBank()
+      setBank(state.bank)
+      setRev(state.rev)
+      setSheetEmpty(state.empty)
+      setNotice(state.empty ? 'Sheet đang trống. Nhập mật khẩu rồi bấm "Đưa lên Sheet".' : 'Đã tải câu hỏi từ Google Sheet.')
+    } catch (error) {
+      setRev(null)
+      setNotice(`${(error as Error).message} Chưa thể lưu thay đổi.`)
+    }
+    setBusy(false)
+  }
+
+  useEffect(() => {
+    void reload()
+  }, [])
 
   const visible = useMemo(() => {
     const keyword = search.trim().toLowerCase()
@@ -153,10 +178,30 @@ export default function QuestionManager() {
     })
   }, [bank, level, kindFilter, search])
 
-  /** Lưu ngân hàng mới và cập nhật giao diện. */
-  const commit = (next: QuestionBank, message: string) => {
-    setBank(next)
-    setNotice(saveBank(next) ? message : 'Không lưu được vào trình duyệt (có thể đang ở chế độ ẩn danh).')
+  /** Lưu ngân hàng mới lên Sheet; chỉ cập nhật giao diện khi lưu thành công. */
+  const commit = async (next: QuestionBank, message: string): Promise<boolean> => {
+    const fail = (text: string) => {
+      setNotice(text)
+      setFormError(text)
+      return false
+    }
+    if (busy) return false
+    if (rev === null) return fail('Chưa kết nối được Google Sheet. Hãy bấm "Tải lại".')
+    if (!password) return fail('Hãy nhập mật khẩu lưu Sheet ở đầu trang.')
+    setBusy(true)
+    setNotice('Đang lưu lên Google Sheet…')
+    try {
+      setRev(await saveSheetBank(next, password, rev))
+      setBank(next)
+      setSheetEmpty(false)
+      setNotice(message)
+      setFormError('')
+      return true
+    } catch (error) {
+      return fail(`Chưa lưu được: ${(error as Error).message}`)
+    } finally {
+      setBusy(false)
+    }
   }
 
   const handleUnlock = () => {
@@ -173,7 +218,7 @@ export default function QuestionManager() {
     }
   }
 
-  const handleSave = () => {
+  const handleSave = async () => {
     if (!draft) return
     const question = fromDraft(draft)
     const problem = validateQuestion(question)
@@ -201,7 +246,7 @@ export default function QuestionManager() {
       next[fixed.difficulty].push(fixed)
     }
 
-    commit(next, draft.isNew ? 'Đã thêm câu hỏi mới.' : 'Đã lưu thay đổi.')
+    if (!(await commit(next, draft.isNew ? 'Đã thêm câu hỏi mới.' : 'Đã lưu thay đổi.'))) return
     setLevel(fixed.difficulty)
     setDraft(null)
     setFormError('')
@@ -234,9 +279,8 @@ export default function QuestionManager() {
   }
 
   const handleReset = () => {
-    if (!window.confirm('Khôi phục bộ câu hỏi mặc định? Mọi chỉnh sửa của bạn trên trình duyệt này sẽ mất.')) return
-    setBank(resetBank())
-    setNotice('Đã khôi phục bộ câu hỏi mặc định.')
+    if (!window.confirm('Thay toàn bộ câu hỏi trên Google Sheet bằng bộ mặc định? Mọi câu đã thêm hoặc sửa sẽ mất.')) return
+    void commit(getDefaultBank(), 'Đã khôi phục bộ câu hỏi mặc định trên Sheet.')
   }
 
   const patch = (changes: Partial<Draft>) => setDraft((previous) => (previous ? { ...previous, ...changes } : previous))
@@ -272,10 +316,14 @@ export default function QuestionManager() {
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-5 py-4">
           <div>
             <h1 className="text-lg font-extrabold text-slate-900">Quản lý ngân hàng câu hỏi</h1>
-            <p className="text-xs text-slate-500">Thay đổi được lưu ngay trong trình duyệt này.</p>
+            <p className="text-xs text-slate-500">Thay đổi được lưu lên Google Sheet, mọi máy đều thấy.</p>
           </div>
           <div className="flex flex-wrap gap-2 text-sm font-semibold">
             <button type="button" onClick={() => { setDraft(emptyDraft(level)); setFormError('') }} className="rounded-full bg-sky-600 px-4 py-2 text-white hover:bg-sky-700">+ Thêm câu hỏi</button>
+            {sheetEmpty && (
+              <button type="button" disabled={busy} onClick={() => void commit(bank, 'Đã đưa toàn bộ câu hỏi lên Sheet.')} className="rounded-full bg-emerald-600 px-4 py-2 text-white hover:bg-emerald-700">Đưa lên Sheet</button>
+            )}
+            <button type="button" disabled={busy} onClick={() => void reload()} className="rounded-full border border-slate-300 bg-white px-4 py-2 hover:bg-slate-50">Tải lại</button>
             <button type="button" onClick={handleExport} className="rounded-full border border-slate-300 bg-white px-4 py-2 hover:bg-slate-50">Xuất JSON</button>
             <button type="button" onClick={() => fileRef.current?.click()} className="rounded-full border border-slate-300 bg-white px-4 py-2 hover:bg-slate-50">Nhập JSON</button>
             <button type="button" onClick={handleReset} className="rounded-full border border-rose-200 bg-white px-4 py-2 text-rose-700 hover:bg-rose-50">Khôi phục mặc định</button>
@@ -286,6 +334,15 @@ export default function QuestionManager() {
       </header>
 
       <main className="mx-auto max-w-6xl space-y-4 px-5 py-6">
+        <input
+          type="password"
+          value={password}
+          onChange={(event) => setPassword(event.target.value)}
+          placeholder="Mật khẩu lưu Sheet (MAT_KHAU)"
+          aria-label="Mật khẩu lưu Sheet"
+          className={`${inputClass} sm:max-w-sm`}
+        />
+
         {notice && (
           <div role="status" className="flex items-center justify-between rounded-xl border border-sky-200 bg-sky-50 px-4 py-2 text-sm text-sky-900">
             <span>{notice}</span>
@@ -421,7 +478,7 @@ export default function QuestionManager() {
 
             <div className="flex justify-end gap-2 text-sm font-bold">
               <button type="button" onClick={() => setDraft(null)} className="rounded-full border border-slate-300 bg-white px-5 py-2 hover:bg-slate-50">Hủy</button>
-              <button type="button" onClick={handleSave} className="rounded-full bg-sky-600 px-5 py-2 text-white hover:bg-sky-700">Lưu câu hỏi</button>
+              <button type="button" onClick={handleSave} disabled={busy} className="rounded-full bg-sky-600 px-5 py-2 text-white hover:bg-sky-700 disabled:opacity-50">{busy ? 'Đang lưu…' : 'Lưu câu hỏi'}</button>
             </div>
           </div>
         </div>

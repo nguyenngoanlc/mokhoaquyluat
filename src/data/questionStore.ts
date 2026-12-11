@@ -1,7 +1,7 @@
 /**
  * @file questionStore.ts
- * @description Kho ngân hàng câu hỏi có thể chỉnh sửa. Lần đầu chạy sẽ sao chép bộ câu hỏi mặc định
- * trong questions.ts vào localStorage; từ đó mọi thao tác thêm / sửa / xóa đều lưu ở trình duyệt.
+ * @description Kho ngân hàng câu hỏi có thể chỉnh sửa.
+ * Ngân hàng chung nằm trên Google Sheet (qua Apps Script); localStorage chỉ giữ bản tạm dùng khi mất mạng.
  * Trò chơi đọc câu hỏi qua getQuestions() thay vì import trực tiếp từ questions.ts.
  */
 
@@ -10,6 +10,11 @@ import type { Question, QuestionDifficulty, QuestionKind, QuestionOption } from 
 
 /** Khóa lưu trong localStorage. Đổi số phiên bản nếu sau này đổi cấu trúc dữ liệu. */
 const STORAGE_KEY = 'mkql-question-bank-v1'
+/** Bản tạm của ngân hàng đã tải từ Google Sheet. Tách khóa riêng để không ghi đè chỉnh sửa cũ trên máy. */
+const CACHE_KEY = 'mkql-sheet-cache-v1'
+/** Địa chỉ ứng dụng web Apps Script gắn với Google Sheet. */
+const SHEET_URL =
+  'https://script.google.com/macros/s/AKfycbyg9n7FvQQ7IzwK-z6uzOLldVEcOy0jA2eG4bm8IL02knuoe56RSSP0D0zG--PyllqDrA/exec'
 
 /** Ngân hàng câu hỏi chia theo mức độ. */
 export type QuestionBank = Record<QuestionDifficulty, Question[]>
@@ -38,7 +43,7 @@ function isBankShape(value: unknown): value is QuestionBank {
 /** Đọc ngân hàng hiện tại (đã chỉnh sửa hoặc mặc định). */
 export function loadBank(): QuestionBank {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY)
+    const raw = window.localStorage.getItem(CACHE_KEY) ?? window.localStorage.getItem(STORAGE_KEY)
     if (raw) {
       const parsed: unknown = JSON.parse(raw)
       if (isBankShape(parsed)) return parsed
@@ -49,24 +54,52 @@ export function loadBank(): QuestionBank {
   return getDefaultBank()
 }
 
-/** Lưu ngân hàng. Trả về false nếu trình duyệt không cho lưu. */
-export function saveBank(bank: QuestionBank): boolean {
+/** Giữ bản tạm trên máy. */
+function cacheBank(bank: QuestionBank): void {
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(bank))
-    return true
+    window.localStorage.setItem(CACHE_KEY, JSON.stringify(bank))
   } catch {
-    return false
+    // trình duyệt không cho lưu: bỏ qua
   }
 }
 
-/** Xóa mọi chỉnh sửa, quay về bộ câu hỏi mặc định. */
-export function resetBank(): QuestionBank {
+/** Gọi Apps Script, ném lỗi tiếng Việt nếu không thành công. */
+async function callSheet(init?: RequestInit): Promise<{ rev: string; bank?: unknown }> {
+  let data: { ok?: boolean; error?: string; rev: string; bank?: unknown }
   try {
-    window.localStorage.removeItem(STORAGE_KEY)
+    const response = await fetch(SHEET_URL, { ...init, signal: AbortSignal.timeout(init ? 45000 : 12000) })
+    data = await response.json()
   } catch {
-    // bỏ qua
+    throw new Error('Không kết nối được Google Sheet.')
   }
-  return getDefaultBank()
+  if (!data.ok) throw new Error(data.error || 'Google Sheet báo lỗi.')
+  return data
+}
+
+export interface SheetState {
+  bank: QuestionBank
+  /** Phiên bản dữ liệu trên Sheet, gửi kèm khi lưu để không ghi đè thay đổi của người khác. */
+  rev: string
+  /** Sheet chưa có câu nào. */
+  empty: boolean
+}
+
+/** Tải ngân hàng từ Sheet. Sheet trống thì giữ bộ đang có trên máy. */
+export async function fetchSheetBank(): Promise<SheetState> {
+  const data = await callSheet()
+  const { bank, error } = parseBankJson(JSON.stringify(data.bank))
+  if (!bank) throw new Error(`Dữ liệu trên Sheet chưa hợp lệ. ${error}`)
+  const empty = DIFFICULTIES.every((level) => bank[level].length === 0)
+  if (!empty) cacheBank(bank)
+  return { bank: empty ? loadBank() : bank, rev: data.rev, empty }
+}
+
+/** Ghi toàn bộ ngân hàng lên Sheet. Trả về phiên bản mới. */
+export async function saveSheetBank(bank: QuestionBank, password: string, rev: string): Promise<string> {
+  // Không đặt Content-Type: gửi dạng text/plain để Apps Script nhận được mà không bị chặn CORS.
+  const data = await callSheet({ method: 'POST', body: JSON.stringify({ password, rev, bank }) })
+  cacheBank(bank)
+  return data.rev
 }
 
 /** Danh sách câu hỏi của một mức độ, dùng cho trò chơi. */
